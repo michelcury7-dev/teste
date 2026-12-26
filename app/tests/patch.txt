@@ -65,6 +65,8 @@ expect buffer132 -63
 expect buffer133 9
 shot matrix.png
 tap FX
+expect page 7
+tap FX
 expect page 0
 sysex F0 7D 44 4D 02 F7
 wait 100

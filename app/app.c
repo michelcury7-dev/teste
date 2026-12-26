@@ -28,8 +28,8 @@
 
 static mx_synth_t synth PLAT_POOL;
 static float render_buf[APP_BLOCK], render_r[APP_BLOCK];
-static cho_t chorus;
-static rv_t reverb;                      /* 39 KB */
+static cho_t chorus PLAT_POOL;           /* (the pool is not zeroed: app_init sets running) */
+static rv_t reverb;                      /* 35 KB */
 static volatile int stopped = 1;         /* the board is not running: silent */
 static uint8_t os_ram[MX_OS_BYTES] PLAT_POOL, patch_ram[MX_PATCH_BYTES] PLAT_POOL;
 
@@ -144,19 +144,34 @@ static void settings_read(settings_t *s) /* as the store has them, or the defaul
     }
 }
 
+/* what the store holds is remembered as a sum, not as a second copy (1.9 KB of the RAM) */
+static uint32_t kept_sum;
+static uint32_t sum_bytes(uint32_t h, const void *p, uint32_t n)
+{
+    const uint8_t *b = p;
+    while (n--)
+        h = (h ^ *b++) * 16777619u;
+    return h;
+}
+static uint32_t settings_sum(const pf_cfg_t *perform)
+{
+    const uint32_t from = offsetof(settings_t, perform), past = from + sizeof set.perform;
+    uint32_t h = sum_bytes(2166136261u, &set, from);
+    h = sum_bytes(h, perform, sizeof set.perform);
+    return sum_bytes(h, (const uint8_t *)&set + past, (uint32_t)sizeof set - past);
+}
 static int settings_kept(void)           /* the settings in use are the store's */
 {
     const px_set_t now = extras_now();
-    static settings_t s;                 /* (1 KB: not on the stack) */
-    settings_read(&s);
-    return s.octave == set.octave && s.link == set.link && s.ignore == set.ignore && s.ble_off == set.ble_off
-           && s.midi_ch == set.midi_ch && s.key_lo == set.key_lo && s.key_top == set.key_top && s.keyctl == set.keyctl
-           && s.spread == set.spread && s.midi_in == set.midi_in && s.chorus == set.chorus && s.ch_quiet == set.ch_quiet
-           && s.ch_mix == set.ch_mix && s.ch_out == set.ch_out && !memcmp(s.rv, set.rv, NRV)
-           && !memcmp(&s.perform, &px_own(&use, &now)->cfg, sizeof s.perform);
+    return settings_sum(&px_own(&use, &now)->cfg) == kept_sum;
 }
-
-static int settings_save(void) { return plat_store_save(OBJ_SETTINGS, &set, sizeof set); }
+static int settings_save(void)
+{
+    const int r = plat_store_save(OBJ_SETTINGS, &set, sizeof set);
+    if (r == 0)
+        kept_sum = settings_sum(&set.perform);
+    return r;
+}
 
 /* ------------------------------------------------------------------ to the board --- */
 /* the main loop's messages for the board, whole: the render moves them all at once, so none is cut by MIDI in */
@@ -777,7 +792,9 @@ void app_init(void)
 {
     stopped = 1;
     ram_live = 0;
+    chorus.running = 0;
     settings_read(&set);
+    kept_sum = settings_sum(&set.perform);
     ajl_init(&link_clock);
     memset(&pages, 0, sizeof pages);
     pages.cfg = set.perform;

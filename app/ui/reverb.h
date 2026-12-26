@@ -1,15 +1,15 @@
 /* PlateZ, the Dattorro figure-of-eight plate of DATTORRO-PLATE-Z (src/platez.c, its topology, taps and controls), for
- * the FM-1: run at 22.05 kHz with 16-bit delay lines, for 39 KB instead of 166 KB and about half the CPU. The dry
+ * the FM-1: run at 22.05 kHz with 16-bit delay lines, for 35 KB instead of 166 KB and about half the CPU. The dry
  * sound stays at 44.1 kHz and stereo. The delay lines keep -12 dB of headroom and cut towards zero, so a tail ends */
 #pragma once
 #include <stdint.h>
 
 /* the controls, 0 .. 100 (RV_ON 0, 1), and the pedal's defaults */
 enum { RV_ON, RV_MIX, RV_DECAY, RV_PRE, RV_DIFF, RV_MOD, RV_DAMP, RV_LOCUT, RV_HICUT, NRV };
-#define RV_DEFAULTS {0, 17, 82, 20, 90, 73, 65, 80, 39}
+#define RV_DEFAULTS {0, 17, 82, 60, 90, 73, 65, 80, 39}
 
 #define RV_N(n) (((uint32_t)(n) * 22050u) / 29761u)          /* Dattorro's lengths, from his rate */
-#define RV_PRE_LEN 2660u                                     /* 120 ms */
+#define RV_PRE_LEN 900u                                      /* 40 ms (RAM is short) */
 #define RV_TOTAL (RV_PRE_LEN + RV_N(142) + RV_N(107) + RV_N(379) + RV_N(277) + RV_N(672) + 16u + RV_N(4453) \
                   + RV_N(1800) + RV_N(3720) + RV_N(908) + 16u + RV_N(4217) + RV_N(2656) + RV_N(3163))
 enum { RL_PRE, RL_IN1, RL_IN2, RL_IN3, RL_IN4, RL_AP1, RL_D1, RL_AP2, RL_D2, RL_AP3, RL_D3, RL_AP4, RL_D4, RL_COUNT };
@@ -92,7 +92,7 @@ static inline void rv_process(rv_t *s, float *left, float *right, uint32_t n, co
     const float hc = rv_half(0.12f + 0.88f * hi * hi), lc = rv_half(0.003f + 0.11f * lo * lo);
     const float damp = rv_half(0.95f - 0.70f * (float)p[RV_DAMP] * 0.01f);
     const float depth = (float)p[RV_MOD] * 0.01f;
-    const uint32_t pre = 1u + (uint32_t)p[RV_PRE] * 2646u / 100u;
+    const uint32_t pre = 1u + (uint32_t)p[RV_PRE] * 882u / 100u;
     float decay_to = dec * (1.30f - 0.37f * dec);
     float dry_to = 2.0f * (1.0f - mix), wet_to = 2.0f * mix;
     float k_in, k_tank, d_in, d_tank;
