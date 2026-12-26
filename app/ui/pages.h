@@ -9,6 +9,7 @@
 #include "perform.h"
 
 enum { PAGE_MAIN, PAGE_ARP, PAGE_SEQ, PAGE_CHORD, PAGE_GLOBAL, PAGE_PATCH, PAGE_KEYS, PAGE_REVERB, NPAGE };
+#define NFXCH (NGLOBAL - GLOBAL_CHORUS)  /* the chorus's rows: on the FX page, above the reverb's */
 /* the PATCH page (GLO again): a patch's own, over the GLOBAL page's */
 enum { KEYF_STEREO, KEYF_LOW, KEYF_HIGH, KEYF_OUT, KEYF_CTL, KEYF_CHORUS, KEYF_REV, KEYF_RVMIX, KEYF_RVDECAY, NKEYF };
 enum { ARPF_MODE, ARPF_RANGE, ARPF_TEMPO, ARPF_DIV, ARPF_GATE, ARPF_LATCH, NARPF };

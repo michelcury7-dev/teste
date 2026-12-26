@@ -66,7 +66,7 @@ static void note_name(char *d, int note)          /* C4 = 60 */
 /* ------------------------------------------------------------------ the settings --- */
 void pages_select(pages_t *g, int delta)
 {
-    static const uint8_t ROWS[NPAGE] = {1, NARPF, SEQ_ROWS, NCHORDF, NGLOBAL, 1, NKEYF, NRV};
+    static const uint8_t ROWS[NPAGE] = {1, NARPF, SEQ_ROWS, NCHORDF, GLOBAL_CHORUS, 1, NKEYF, NFXCH + NRV};
     if (g->page == PAGE_PATCH) {
         patch_select(&g->patch, delta);
         return;
@@ -168,7 +168,18 @@ int pages_turn(pages_t *g, int knob, int delta)
     case PAGE_REVERB:
         if (knob >= 0)
             return 0;
-        g->rv[row] = (uint8_t)(row == RV_ON ? delta > 0 : limit(g->rv[row] + 2 * delta, 0, 100));
+        if (row >= NFXCH) {
+            const int f = row - NFXCH;
+            g->rv[f] = (uint8_t)(f == RV_ON ? delta > 0 : limit(g->rv[f] + 2 * delta, 0, 100));
+        } else if (GLOBAL_CHORUS + row == GLOBAL_CHORUS) {
+            g->chorus = (uint8_t)limit(g->chorus + delta, 0, 2);
+        } else if (GLOBAL_CHORUS + row == GLOBAL_CHNOISE) {
+            g->ch_noise = delta > 0;
+        } else if (GLOBAL_CHORUS + row == GLOBAL_CHMIX) {
+            g->ch_mix = (uint8_t)limit(g->ch_mix + 5 * delta, 0, 100);
+        } else {
+            g->ch_out = (uint8_t)limit(g->ch_out + delta, 0, 2);
+        }
         return 1;
     case PAGE_GLOBAL:
         if (knob >= 0)
@@ -191,16 +202,8 @@ int pages_turn(pages_t *g, int knob, int delta)
             g->key_hi = (uint8_t)limit(g->key_hi + delta, g->key_lo, 127);
         else if (row == GLOBAL_KEYCTL)
             g->keyctl = delta > 0;
-        else if (row == GLOBAL_STEREO)
-            g->spread = (uint8_t)limit(g->spread + 10 * delta, 0, 100);
-        else if (row == GLOBAL_CHORUS)
-            g->chorus = (uint8_t)limit(g->chorus + delta, 0, 2);
-        else if (row == GLOBAL_CHNOISE)
-            g->ch_noise = delta > 0;
-        else if (row == GLOBAL_CHMIX)
-            g->ch_mix = (uint8_t)limit(g->ch_mix + 5 * delta, 0, 100);
         else
-            g->ch_out = (uint8_t)limit(g->ch_out + delta, 0, 2);
+            g->spread = (uint8_t)limit(g->spread + 10 * delta, 0, 100);
         return 1;
     default: return 0;
     }
@@ -346,8 +349,21 @@ static void keys_text(const pages_t *g, int f, char *v)
     }
 }
 
+/* a row of the FX page: the chorus's, then the reverb's */
+static void fx_row(const pages_t *g, int row, const char **name, char *v)
+{
+    if (row < NFXCH) {
+        *name = GLOBAL_ROW[GLOBAL_CHORUS + row];
+        global_text(g, GLOBAL_CHORUS + row, v);
+    } else {
+        *name = RV_ROW[row - NFXCH];
+        rv_text(g, row - NFXCH, v);
+    }
+}
+
 void pages_value(const pages_t *g, char *name, char *value)
 {
+    const char *n;
     int row = g->sel[g->page];
     name[0] = value[0] = 0;
     switch (g->page) {
@@ -380,8 +396,8 @@ void pages_value(const pages_t *g, char *name, char *value)
         break;
     case PAGE_PATCH: patch_value(&g->patch, name, value); break;
     case PAGE_REVERB:
-        copy(name, RV_ROW[row]);
-        rv_text(g, row, value);
+        fx_row(g, row, &n, value);
+        copy(name, n);
         break;
     case PAGE_KEYS:
         copy(name, KEYS_ROW[row]);
@@ -515,8 +531,9 @@ static void draw_reverb(const pages_t *g)
     char v[TEXT_MAX];
     int i, first = g->sel[PAGE_REVERB] < 5 ? 0 : g->sel[PAGE_REVERB] - 4;
     for (i = 0; i < 5; i++) {
-        rv_text(g, first + i, v);
-        row(BODY_Y + 3 + i * 27, 25, RV_ROW[first + i], v, first + i == g->sel[PAGE_REVERB]);
+        const char *n;
+        fx_row(g, first + i, &n, v);
+        row(BODY_Y + 3 + i * 27, 25, n, v, first + i == g->sel[PAGE_REVERB]);
     }
 }
 
@@ -535,10 +552,10 @@ static void draw_keys(const pages_t *g)
 
 void pages_draw(uint16_t *px, int y0, int h, const pages_t *g)
 {
-    static const char *const TITLE[NPAGE] = {"", "ARPEGGIO", "SEQUENCER", "CHORDS", "GLOBAL", "", "PATCH", "REVERB"};
+    static const char *const TITLE[NPAGE] = {"", "ARPEGGIO", "SEQUENCER", "CHORDS", "GLOBAL", "", "PATCH", "EFFECTS"};
     const char *bar = g->page == PAGE_ARP ? (g->arp_on ? "ON" : "OFF") : g->page == PAGE_SEQ
                       ? (g->seq_on ? "PLAY" : "STOP") : g->page == PAGE_CHORD ? (g->chord_on ? "ON" : "OFF") : g->page == PAGE_PATCH
-                      ? g->patch.name : g->page == PAGE_KEYS ? g->patch.name : g->page == PAGE_REVERB ? "DATTORRO PLATE" : "SETTINGS";
+                      ? g->patch.name : g->page == PAGE_KEYS ? g->patch.name : g->page == PAGE_REVERB ? "CHORUS + REVERB" : "SETTINGS";
     char name[TEXT_MAX], value[TEXT_MAX], text[TEXT_MAX];
     int n = 0;
     pages_value(g, name, value);

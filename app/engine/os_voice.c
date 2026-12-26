@@ -737,12 +737,18 @@ static uint16_t between(const uint16_t *t, uint16_t at)
 #define LIFT_UNDER 23                    /* an octave over the timer's floor, so that bend and vibrato have room */
 static int low_octaves(const uint8_t *vb, const os_pitch_t *c, int32_t *lift)
 {
-    int32_t key = (int32_t)vb[VB_NOTE] - 12, at;
+    int32_t key = (int32_t)vb[VB_NOTE] - 12, at, now;
     int k = 0;
     *lift = 0;
     if (!c->source)
         return 0;
-    at = (int16_t)c->base / 256 + key;
+    now = key;
+    if (c->source == 2) {                /* gliding: the octaves of where it is, not of the key it goes to */
+        now = rd16(vb + VB_GLIDE) >> 9;
+        if (now)
+            key = now;                   /* (else at its bottom: under 12 the key tells how far under) */
+    }
+    at = (int16_t)c->base / 256 + (now ? now : key);
     while (at + 12 * k < LIFT_UNDER && k < 4)
         k++;
     if (k)

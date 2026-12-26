@@ -141,6 +141,8 @@ trademarks, named only to say what this firmware plays.
 
 SAVE on GLOBAL keeps them.
 
+**EFFECTS page** (FX twice): the chorus, then the reverb. SAVE there keeps both.
+
 **Chorus** (Chorus106, JUNO-106 style): CHORUS (OFF, I, II), CHORUS NOISE, CHORUS MIX (50 % is the real instrument),
 CHORUS OUT (STEREO, MONO, WIDE: clean left, chorus right).
 
