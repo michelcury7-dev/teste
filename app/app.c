@@ -12,7 +12,10 @@
  * the OS's state, the same under either OS. It is kept in the flash as two copies, the newer whole one loaded at
  * power-on; a RAM never kept (the first start) gets the factory's defaults. Nothing is calibrated: what 1.11's
  * calibration finds on these voices is known (engine/os.c). */
+#include <stddef.h>
+
 #include "beam.h"
+#include "chorus.h"
 #include "extras.h"
 #include "link_clock.h"
 #include "mx_synth.h"
@@ -24,29 +27,64 @@
 #include "splash.h"
 
 static mx_synth_t synth PLAT_POOL;
-static float render_buf[APP_BLOCK];
+static float render_buf[APP_BLOCK], render_r[APP_BLOCK];
+static cho_t chorus;
+static rv_t reverb;                      /* 39 KB */
 static volatile int stopped = 1;         /* the board is not running: silent */
 static uint8_t os_ram[MX_OS_BYTES] PLAT_POOL, patch_ram[MX_PATCH_BYTES] PLAT_POOL;
 
 #define FULL_SCALE 8388607.0f            /* the render's 24 bits */
+#define CHORUS_TRIM 0.35f                /* the chorus adds level: turned down with it */
 #define MIDI_CH 0u                       /* the keys play on channel 1, the OS's on its first start */
 #define SPLASH_HOLD_MS 1200u             /* the boot screen kept this long at power-on (it plays meanwhile) */
 #define SPLASH_READY_MS 700u             /* and at least this long once it plays again after a ROM came in or went */
 
 /* ------------------------------------------------------------------ settings --- */
 #define SET_MAGIC 0x3258544Du            /* "MTX2" */
+#define PK_KEPT 5u                       /* a patch's settings in patch[]: KEYF_STEREO .. KEYF_CTL */
 typedef struct {
     uint32_t magic;
-    int8_t octave;                       /* -2 .. +2 */
+    int8_t octave;                       /* -4 .. +2 */
     uint8_t link;                        /* Ableton Link on */
     uint8_t ignore;                      /* the presets' extras not used (0 in a store from before there were any) */
     uint8_t ble_off;                     /* Bluetooth switched off (0 in a store from before the switch) */
     pf_cfg_t perform;                    /* the arpeggiator, the sequencer, the chords: the player's own */
+    /* added later: all zeros are the defaults, and a shorter store from before keeps the rest */
+    uint8_t midi_ch;                     /* 0 .. 15 */
+    uint8_t key_lo, key_top;             /* the range sent out: key_lo .. 127 - key_top */
+    uint8_t keyctl, spread;
+    uint8_t midi_in;                     /* 0 all, 1 .. 16 */
+    uint8_t spare[2];
+    /* added later too: each RAM patch's own (pages.h's pk; all 0: GLOBAL) */
+    uint8_t patch[2u * PX_PATCHES][PK_KEPT];
+    /* the chorus, added after: all zeros are the defaults (off; hiss on, 50 %, stereo) */
+    uint8_t chorus, ch_quiet;
+    int8_t ch_mix;                       /* from 50 % */
+    uint8_t ch_out;
+    uint8_t patch_chorus[2u * PX_PATCHES];   /* each RAM patch's own: 0 GLOBAL, else CHO_* + 1 */
+    /* the reverb, added after */
+    int8_t rv[NRV];                      /* from RV_DEFAULTS: all zeros, the defaults (off) */
+    uint8_t rv_spare[3];
+    uint8_t patch_rv[2u * PX_PATCHES][3];    /* REVERB, MIX, DECAY: 0 GLOBAL */
 } settings_t;
+#define SET_V1 offsetof(settings_t, midi_ch)
+#define SET_V2 offsetof(settings_t, patch)
+#define SET_V3 offsetof(settings_t, chorus)
+#define SET_V4 offsetof(settings_t, rv)
+typedef char reverb_is_added_after[SET_V4 == SET_V3 + 4u + 2u * PX_PATCHES ? 1 : -1];
+static const uint8_t RV_DEF[NRV] = RV_DEFAULTS;
+typedef char chorus_is_added_after[SET_V3 == SET_V2 + 2u * PX_PATCHES * PK_KEPT ? 1 : -1];
 static settings_t set;
 static perform_t perf;                   /* between the keys and MIDI in and the board (ui/perform.h) */
 static pages_t pages;                    /* the pages beside the main screen, and their view of the settings */
 static px_use_t use;                     /* whose the extras in use are: a preset's, or the player's own (ui/extras.h) */
+
+/* what holds now of the settings a patch may have as its own: its own, else GLOBAL's (keys_follow) */
+static struct {
+    uint8_t ch, lo, hi, keyctl, spread, chorus;
+    uint8_t rv[NRV];
+} kx = {0, 0, 127, 0, 0, 0, RV_DEFAULTS};
+static int32_t pk_prog = -1;             /* the program pages.pk is of */
 
 static px_set_t extras_now(void)
 {
@@ -56,21 +94,65 @@ static px_set_t extras_now(void)
 
 static void settings_read(settings_t *s) /* as the store has them, or the defaults */
 {
-    if (plat_store_load(OBJ_SETTINGS, s, sizeof *s) != (int)sizeof *s || s->magic != SET_MAGIC
-        || s->octave < -2 || s->octave > 2 || s->link > 1 || s->ignore > 1 || s->ble_off > 1
+    int ok;
+    memset(s, 0, sizeof *s);
+    ok = plat_store_load(OBJ_SETTINGS, s, sizeof *s) == (int)sizeof *s;
+    if (!ok) {                           /* a store from before the reverb */
+        memset(s, 0, sizeof *s);
+        ok = plat_store_load(OBJ_SETTINGS, s, SET_V4) == (int)SET_V4;
+    }
+    if (!ok) {                           /* a store from before the chorus */
+        memset(s, 0, sizeof *s);
+        ok = plat_store_load(OBJ_SETTINGS, s, SET_V3) == (int)SET_V3;
+    }
+    if (!ok) {                           /* a store from before the patches' own */
+        memset(s, 0, sizeof *s);
+        ok = plat_store_load(OBJ_SETTINGS, s, SET_V2) == (int)SET_V2;
+    }
+    if (!ok) {                           /* a store from before the new settings */
+        memset(s, 0, sizeof *s);
+        ok = plat_store_load(OBJ_SETTINGS, s, SET_V1) == (int)SET_V1;
+    }
+    if (!ok || s->magic != SET_MAGIC
+        || s->midi_ch > 15 || s->key_lo > 127 || s->key_top > 127 - s->key_lo || s->keyctl > 1 || s->spread > 100 || s->midi_in > 16
+        || s->octave < -4 || s->octave > 2 || s->link > 1 || s->ignore > 1 || s->ble_off > 1
         || !pf_cfg_valid(&s->perform)) {
         memset(s, 0, sizeof *s);
         s->magic = SET_MAGIC;
         pf_defaults(&s->perform);
+    }
+    {                                    /* a patch's own out of range: GLOBAL */
+        static const uint8_t MAX[PK_KEPT] = {11, 128, 128, 16, 2};
+        uint32_t i, f;
+        for (i = 0; i < 2u * PX_PATCHES; i++)
+        {
+            for (f = 0; f < PK_KEPT; f++)
+                if (s->patch[i][f] > MAX[f])
+                    s->patch[i][f] = 0;
+            if (s->patch_chorus[i] > 3)
+                s->patch_chorus[i] = 0;
+            if (s->patch_rv[i][0] > 2 || s->patch_rv[i][1] > 21 || s->patch_rv[i][2] > 21)
+                s->patch_rv[i][0] = s->patch_rv[i][1] = s->patch_rv[i][2] = 0;
+        }
+        for (i = 0; i < NRV; i++) {
+            const int v = RV_DEF[i] + s->rv[i];
+            if (v < 0 || v > (i == RV_ON ? 1 : 100))
+                s->rv[i] = 0;
+        }
+        if (s->chorus > 2 || s->ch_quiet > 1 || s->ch_mix < -50 || s->ch_mix > 50 || s->ch_out > 2)
+            s->chorus = s->ch_quiet = s->ch_out = 0, s->ch_mix = 0;
     }
 }
 
 static int settings_kept(void)           /* the settings in use are the store's */
 {
     const px_set_t now = extras_now();
-    settings_t s;
+    static settings_t s;                 /* (1 KB: not on the stack) */
     settings_read(&s);
     return s.octave == set.octave && s.link == set.link && s.ignore == set.ignore && s.ble_off == set.ble_off
+           && s.midi_ch == set.midi_ch && s.key_lo == set.key_lo && s.key_top == set.key_top && s.keyctl == set.keyctl
+           && s.spread == set.spread && s.midi_in == set.midi_in && s.chorus == set.chorus && s.ch_quiet == set.ch_quiet
+           && s.ch_mix == set.ch_mix && s.ch_out == set.ch_out && !memcmp(s.rv, set.rv, NRV)
            && !memcmp(&s.perform, &px_own(&use, &now)->cfg, sizeof s.perform);
 }
 
@@ -223,6 +305,13 @@ static void board_in(uint32_t n)         /* audio interrupt: the main loop's mes
         }
         if (st < 0x80 || st >= 0xF0)
             continue;                        /* (SysEx from USB comes whole to app_sysex) */
+        if (set.midi_in) {                   /* one channel only, played as the keys' own */
+            if ((st & 0x0F) != set.midi_in - 1)
+                continue;
+            st = (uint8_t)((st & 0xF0) | MIDI_CH);
+        }
+        if ((st & 0xF0) == 0x90 && d2 && (d1 < kx.lo || d1 > kx.hi))
+            continue;                        /* outside the key range (the note offs all pass) */
         if ((st & 0xF0) == 0xB0 && d1 == 7) {
             volume_q12 = (int32_t)((d2 * 4096u + 63u) / 127u);
             continue;
@@ -526,15 +615,20 @@ void app_render(int32_t *lr, uint32_t n, uint32_t master_q12)
         snap_ask = 2;
     }
     board_in(n);
-    mx_synth_render(&synth, render_buf, n);
+    if (synth.spread != kx.spread)
+        mx_synth_spread(&synth, kx.spread);
+    mx_synth_render_lr(&synth, render_buf, render_r, n);
+    cho_process(&chorus, render_buf, render_r, n, kx.chorus, !set.ch_quiet, (float)(50 + set.ch_mix) * 0.01f,
+                set.ch_out, CHORUS_TRIM);
+    rv_process(&reverb, render_buf, render_r, n, kx.rv);
     volume_knob((int32_t)plat_master());
     gain = (float)volume_q12 * (1.0f / 4096.0f);
     gain *= gain * FULL_SCALE;               /* (the square, as fm1-base's APP_GAIN) */
     step = n ? (gain - was) / (float)n : 0.0f;
     for (i = 0; i < n; i++) {
-        int32_t s = (int32_t)(render_buf[i] * (was += step));
-        lr[2 * i] = s;
-        lr[2 * i + 1] = s;
+        was += step;
+        lr[2 * i] = (int32_t)(render_buf[i] * was);
+        lr[2 * i + 1] = (int32_t)(render_r[i] * was);
     }
     was = gain;
     pm = n ? (plat_ticks24() - t0) / PLAT_TICKS_PER_US * 441u / (n * 10u) : 0u;
@@ -691,6 +785,21 @@ void app_init(void)
     pages.link = set.link;
     pages.ignore = set.ignore;
     pages.ble = !set.ble_off;
+    pages.midi_ch = set.midi_ch;
+    pages.midi_in = set.midi_in;
+    pages.key_lo = set.key_lo;
+    pages.key_hi = (uint8_t)(127 - set.key_top);
+    pages.keyctl = set.keyctl;
+    pages.spread = set.spread;
+    pages.chorus = set.chorus;
+    pages.ch_noise = !set.ch_quiet;
+    pages.ch_mix = (uint8_t)(50 + set.ch_mix);
+    pages.ch_out = set.ch_out;
+    {
+        int i;
+        for (i = 0; i < NRV; i++)
+            pages.rv[i] = (uint8_t)(RV_DEF[i] + set.rv[i]);
+    }
     if (set.ble_off)
         plat_ble_enable(0);                  /* (Wi-Fi may still start the radio: it stays quiet) */
     {
@@ -812,7 +921,7 @@ static int editor_sysex(const uint8_t *p, uint32_t n)   /* 02 to 05 */
         r[i++] = (uint8_t)(v >> 7), r[i++] = (uint8_t)(v & 0x7F);
         r[i++] = (uint8_t)(extras_on() | boot_state << 4);
         r[i++] = (uint8_t)pages.page;
-        r[i++] = (uint8_t)(set.octave + 2);
+        r[i++] = (uint8_t)(set.octave < -2 ? 0 : set.octave + 2);
         r[i++] = (uint8_t)volume_midi();
         r[i++] = (uint8_t)(programs() / 100);
         i = ascii(r, i, version_text());
@@ -896,7 +1005,7 @@ static int preset_state(void)            /* EX_PRESET */
 static int extra_get(int f)
 {
     switch (f) {
-    case EX_OCTAVE: return set.octave + 2;
+    case EX_OCTAVE: return set.octave < -2 ? 0 : set.octave + 2;
     case EX_ARP: return pages.arp_on;
     case EX_SEQ: return pages.seq_on;
     case EX_CHORD: return pages.chord_on;
@@ -1344,11 +1453,36 @@ static void edits_send(uint32_t now)     /* one value, the newest, when the OS i
     edit.at = (edit.at + 1u) % PATCH_N;
 }
 
+/* The main screen's knobs answer to the hand's speed, as a pot would: a step a detent turned slowly, for fine tuning,
+ * and the whole range in about 16 quick detents */
+#define KNOB_FAST_MS 30u                 /* a detent's time, under which the turn is fast */
+#define KNOB_MID_MS 60u
+#define KNOB_SLOW_MS 110u                /* and from which it is slow */
+static int32_t knob_step(int k, int32_t e, uint32_t now)
+{
+    static uint32_t turned[4];
+    static int8_t way[4];
+    const int32_t range = KNOBS[k].hi - KNOBS[k].lo, dir = e < 0 ? -1 : 1;
+    const uint32_t each = (now - turned[k]) / (uint32_t)(e * dir);
+    int32_t step = 1;
+    if (dir == way[k]) {                 /* (a turn back starts fine) */
+        if (each < KNOB_FAST_MS)
+            step = (range + 8) / 16;
+        else if (each < KNOB_MID_MS)
+            step = (range + 16) / 32;
+        else if (each < KNOB_SLOW_MS)
+            step = 2;
+    }
+    turned[k] = now;
+    way[k] = (int8_t)dir;
+    return e * step;
+}
+
 static void knob_turn(int k, int32_t e, uint32_t now)
 {
     int8_t *v = &pages.patch.v[KNOBS[k].byte];
     char t[12];
-    *v = (int8_t)clamp(*v + e, KNOBS[k].lo, KNOBS[k].hi);
+    *v = (int8_t)clamp(*v + knob_step(k, e, now), KNOBS[k].lo, KNOBS[k].hi);
     edited(KNOBS[k].byte, now);
     ui.last_knob = k;
     int_text(*v, t);
@@ -1370,6 +1504,7 @@ static struct {
     uint8_t chosen;                      /* a place was chosen: from banks 2 .. 9 there is none to begin with */
     uint8_t editor, has;                 /* asked by the editor; there are extras to write */
     px_set_t extras;
+    uint8_t pk[NKEYF];                   /* the patch's own settings, to go with it */
     uint32_t until, wrote_ms;
     uint8_t was[MX_RECORD_BYTES], seen[MX_RECORD_BYTES];   /* the record before, and as last seen */
 } save;
@@ -1391,6 +1526,16 @@ static void save_end(int ok)
             px_pack(r, &save.extras, preset_sound(save.to));
         px_dirty[save.to / 100] = 1;
         keep.saved = 1;
+        if (save.to < PRESETS && (memcmp(set.patch[save.to], save.pk, PK_KEPT)
+                                  || set.patch_chorus[save.to] != save.pk[KEYF_CHORUS]
+                                  || memcmp(set.patch_rv[save.to], save.pk + KEYF_REV, 3))) {
+            memcpy(set.patch_rv[save.to], save.pk + KEYF_REV, 3);
+            memcpy(set.patch[save.to], save.pk, PK_KEPT);
+            set.patch_chorus[save.to] = save.pk[KEYF_CHORUS];
+            pk_prog = -1;                /* (read again) */
+            if (settings_save() != 0)
+                app_say("PATCH KEYS", "NOT KEPT");
+        }
         if (!set.ignore)
             px_taken(&use);
         if (save.to != save.from)
@@ -1437,6 +1582,7 @@ static int save_begin(int32_t to, int editor)    /* 0: one is under way */
     save.editor = (uint8_t)editor;
     save.until = plat_ms() + SAVE_WAIT_MS;
     save.extras = extras_now();
+    memcpy(save.pk, pages.pk, NKEYF);
     save.has = (uint8_t)(!set.ignore || preset_extras(save.from, &save.extras));   /* (ignored: the preset's go along) */
     patch_digits(to, t);
     app_say("SAVING", t);
@@ -1580,8 +1726,67 @@ static uint8_t key_note[NKEYS];          /* what each held key plays, + 1; 0 not
 static uint32_t rec_down;                /* REC held: a key pressed sets the chords' key */
 static int rec_keyed;                    /* it did: REC's release does nothing more */
 
+/* ------------------------------------------------------------------ the keys, to MIDI out and as controls --- */
+static uint8_t out_note[NKEYS];          /* the note each held key sent out, + 1; 0 none */
+static uint32_t ctl_keys;                /* the black keys held as controls */
+static int ctl_bend, ctl_mod;            /* what they last gave: -1, 0, 1; 0, 1 */
+
+static void midi_out(uint8_t st, uint8_t d1, uint8_t d2)   /* on the chosen channel */
+{
+    st = (uint8_t)(st | kx.ch);
+    plat_midi_send((uint32_t)st >> 4 | (uint32_t)st << 8 | (uint32_t)d1 << 16 | (uint32_t)d2 << 24, TO_USB);
+}
+
+static void ctl_send(uint8_t st, uint8_t d1, uint8_t d2)   /* to our voices and out */
+{
+    const uint8_t m[3] = {(uint8_t)(st | MIDI_CH), d1, d2};
+    to_board(m, 3);
+    midi_out(st, d1, d2);
+}
+
+static int black_key(uint32_t k)         /* 0 .. 10 from the left, or -1: a white key (key 0 is an F) */
+{
+    static const int8_t AT[12] = {-1, 0, -1, 1, -1, 2, -1, -1, 3, -1, 4, -1};   /* F .. E */
+    int b = AT[k % 12u];
+    return b < 0 ? -1 : (int)(k / 12u) * 5 + b;
+}
+
+static void ctl_update(void)
+{
+    enum { DOWN, UP, MOD };
+    static const uint8_t DOES[11] = {DOWN, DOWN, DOWN, UP, UP, MOD, MOD, MOD, DOWN, DOWN, UP};
+    int held[3] = {0, 0, 0}, bend, mod;
+    uint32_t k;
+    for (k = 0; k < NKEYS; k++)
+        if (ctl_keys >> k & 1u)
+            held[DOES[black_key(k)]] = 1;
+    bend = held[UP] - held[DOWN];
+    mod = held[MOD];
+    if (bend != ctl_bend) {
+        uint32_t v = bend < 0 ? 0u : bend > 0 ? 16383u : 8192u;
+        ctl_send(0xE0, (uint8_t)(v & 127u), (uint8_t)(v >> 7));
+        ctl_bend = bend;
+    }
+    if (mod != ctl_mod) {
+        ctl_send(0xB0, 1, mod ? 127 : 0);
+        ctl_mod = mod;
+    }
+}
+
+static void out_release(uint32_t k)      /* the note sent out and the control this key holds */
+{
+    if (out_note[k])
+        midi_out(0x80, (uint8_t)(out_note[k] - 1), 64);
+    out_note[k] = 0;
+    if (ctl_keys >> k & 1u) {
+        ctl_keys &= ~(1u << k);
+        ctl_update();
+    }
+}
+
 static void key_up(uint32_t k)
 {
+    out_release(k);
     if (key_note[k])
         pf_key(&perf, key_note[k] - 1, 0);
     key_note[k] = 0;
@@ -1601,6 +1806,11 @@ static void ui_reset(void)               /* at each start of the board (the host
     save.state = SAVE_NO;
     recall_reset();
     memset(&edit, 0, sizeof edit);
+    {
+        uint32_t k;
+        for (k = 0; k < NKEYS; k++)
+            out_release(k);
+    }
     memset(key_note, 0, sizeof key_note);
     memset(&out, 0, sizeof out);
 }
@@ -1627,7 +1837,18 @@ static void key_down(uint32_t k, uint8_t velocity)
         app_say("KEY", pages_key_name(n));
         return;
     }
+    if (kx.keyctl) {                     /* black keys control, white ones are off */
+        if (black_key(k) >= 0) {
+            ctl_keys |= 1u << k;
+            ctl_update();
+        }
+        return;
+    }
     n = clamp(n + 12 * set.octave, 0, 127);
+    if (n < kx.lo || n > kx.hi)
+        return;                          /* outside the key range: silent, here and out */
+    out_note[k] = (uint8_t)(n + 1);
+    midi_out(0x90, (uint8_t)n, velocity ? velocity : 1);
     key_note[k] = (uint8_t)(n + 1);
     pf_key(&perf, n, velocity ? velocity : 1);
 }
@@ -1678,11 +1899,60 @@ static void octave(int32_t o)
 {
     char t[4];
     keys_up();
-    set.octave = pages.octave = (int8_t)clamp(o, -2, 2);
+    set.octave = pages.octave = (int8_t)clamp(o, -4, 2);
     t[0] = set.octave < 0 ? '-' : '+';
     t[1] = (char)('0' + (set.octave < 0 ? -set.octave : set.octave));
     t[2] = 0;
     app_say("OCTAVE", t);
+}
+
+/* the program's own settings as it is reached, and what holds now; the keys are let go (on the old channel and mode)
+ * before a change that would leave them stuck */
+static void keys_follow(void)
+{
+    const int32_t p = program_playing();
+    uint8_t ch, lo, hi, ctl;
+    const uint8_t *k = pages.pk;
+    if (p >= 0 && p != pk_prog) {
+        pk_prog = p;
+        if (p < PRESETS) {
+            memcpy(pages.pk, set.patch[p], PK_KEPT);
+            pages.pk[KEYF_CHORUS] = set.patch_chorus[p];
+            memcpy(pages.pk + KEYF_REV, set.patch_rv[p], 3);
+        } else
+            memset(pages.pk, 0, NKEYF);
+    }
+    pages.pk_ok = pk_prog >= 0 && pk_prog < PRESETS;
+    ch = k[KEYF_OUT] ? (uint8_t)(k[KEYF_OUT] - 1) : set.midi_ch;
+    lo = k[KEYF_LOW] ? (uint8_t)(k[KEYF_LOW] - 1) : set.key_lo;
+    hi = k[KEYF_HIGH] ? (uint8_t)(k[KEYF_HIGH] - 1) : (uint8_t)(127 - set.key_top);
+    if (lo > hi) {                       /* GLOBAL changed under a patch's own: the patch's wins */
+        if (k[KEYF_LOW])
+            hi = 127;
+        else
+            lo = 0;
+    }
+    ctl = k[KEYF_CTL] ? (uint8_t)(k[KEYF_CTL] - 1) : set.keyctl;
+    if (ch != kx.ch || lo != kx.lo || hi != kx.hi || ctl != kx.keyctl) {
+        keys_up();
+        kx.ch = ch;
+        kx.lo = lo;
+        kx.hi = hi;
+        kx.keyctl = ctl;
+    }
+    kx.chorus = k[KEYF_CHORUS] ? (uint8_t)(k[KEYF_CHORUS] - 1) : set.chorus;
+    {
+        int i;
+        for (i = 0; i < NRV; i++)
+            kx.rv[i] = (uint8_t)(RV_DEF[i] + set.rv[i]);
+        if (k[KEYF_REV])
+            kx.rv[RV_ON] = (uint8_t)(k[KEYF_REV] - 1);
+        if (k[KEYF_RVMIX])
+            kx.rv[RV_MIX] = (uint8_t)((k[KEYF_RVMIX] - 1) * 5);
+        if (k[KEYF_RVDECAY])
+            kx.rv[RV_DECAY] = (uint8_t)((k[KEYF_RVDECAY] - 1) * 5);
+    }
+    kx.spread = k[KEYF_STEREO] ? (uint8_t)((k[KEYF_STEREO] - 1) * 10) : set.spread;
 }
 
 static void page_turn(int knob, int32_t e, uint32_t now)   /* a page's setting, or the patch's */
@@ -1699,6 +1969,26 @@ static void page_turn(int knob, int32_t e, uint32_t now)   /* a page's setting, 
         if (pages.octave != set.octave)
             octave(pages.octave);
         set.link = pages.link;
+        set.midi_ch = pages.midi_ch;
+        set.key_lo = pages.key_lo;
+        set.key_top = (uint8_t)(127 - pages.key_hi);
+        set.keyctl = pages.keyctl;
+        set.spread = pages.spread;
+        set.chorus = pages.chorus;
+        set.ch_quiet = !pages.ch_noise;
+        set.ch_mix = (int8_t)(pages.ch_mix - 50);
+        set.ch_out = pages.ch_out;
+        {
+            int i;
+            for (i = 0; i < NRV; i++)
+                set.rv[i] = (int8_t)(pages.rv[i] - RV_DEF[i]);
+        }
+        keys_follow();
+        if (pages.midi_in != set.midi_in) {
+            set.midi_in = pages.midi_in;
+            keys_up();
+            pf_all_off(&perf);           /* (the old channel's note offs would not get through) */
+        }
         if (pages.ble == set.ble_off) {
             set.ble_off = !pages.ble;
             plat_ble_enable(pages.ble);
@@ -1747,14 +2037,14 @@ static void button(uint32_t k, uint32_t now)
         int dir = k == B_OCTUP ? 1 : -1;
         if (pages.seq_on && !pages.arp_on) {     /* the sequencer transposing: its octave, not the keys' */
             pf_seq_octave(&perf, dir);
-        } else if (set.octave + dir >= -2 && set.octave + dir <= 2) {
+        } else if (set.octave + dir >= -4 && set.octave + dir <= 2) {
             octave(set.octave + dir);
             settings_save();
         }
         break;
     }
     case B_SAVE:
-        if (pages.page == PAGE_GLOBAL)
+        if (pages.page == PAGE_GLOBAL || pages.page == PAGE_REVERB)
             page_save();
         else
             save_press(now);
@@ -1763,18 +2053,27 @@ static void button(uint32_t k, uint32_t now)
         if (pages.page != PAGE_MAIN) {
             pages.page = PAGE_MAIN;
         } else {
+            keys_up();
+            midi_out(0xB0, 123, 0);
             app_panic();
             app_say("ALL NOTES", "OFF");
         }
         break;
     case B_ARP: feature(PAGE_ARP, pages.arp_on, arpeggio); break;
     case B_SEQ: page_toggle(PAGE_SEQ); break;
-    case B_GLO: page_toggle(PAGE_GLOBAL); break;
+    case B_GLO:                              /* GLOBAL, again the PATCH's, again the main screen */
+        if (pages.page == PAGE_GLOBAL)
+            page_toggle(PAGE_KEYS);
+        else
+            page_toggle(pages.page == PAGE_KEYS ? PAGE_KEYS : PAGE_GLOBAL);
+        break;
     case B_EDIT: patch_page(PG_DCO1, PG_TRACK); break;
     case B_ENV: patch_page(PG_ENV1, PG_ENV3); break;
     case B_LFO: patch_page(PG_LFO1, PG_LFO2); break;
     case B_FX:                               /* the Matrix has no effects: its modulation matrix */
         if (pages.page == PAGE_PATCH && pages.patch.group == PG_MATRIX)
+            page_toggle(PAGE_REVERB);    /* FX again: the reverb */
+        else if (pages.page == PAGE_REVERB)
             pages.page = PAGE_MAIN;
         else
             patch_page(PG_MATRIX, PG_MATRIX);
@@ -1786,7 +2085,7 @@ static void button(uint32_t k, uint32_t now)
 
 static uint32_t lit_buttons(void)        /* what is on, and the page shown */
 {
-    static const uint8_t PAGE_BUTTON[NPAGE] = {B_HOME, B_ARP, B_SEQ, B_REC, B_GLO, B_EDIT};
+    static const uint8_t PAGE_BUTTON[NPAGE] = {B_HOME, B_ARP, B_SEQ, B_REC, B_GLO, B_EDIT, B_GLO, B_FX};
     int g = pages.patch.group, b = PAGE_BUTTON[pages.page];
     uint32_t lit;
     if (pages.page == PAGE_PATCH && g > PG_TRACK)
@@ -1821,6 +2120,7 @@ static void input(void)
     uint32_t keys, btn = plat_buttons(), k, now = plat_ms();
     uint8_t prs = 0;
     int32_t e;
+    keys_follow();
     touch_poll();
     keys = touch_keys();
     for (k = 0; k < NKEYS; k++) {
@@ -1834,8 +2134,10 @@ static void input(void)
     }
     if (prs != ui.prs_sent && (prs > ui.prs_sent + 2u || prs + 2u < ui.prs_sent || !prs)) {
         uint8_t m[2] = {(uint8_t)(0xD0 | MIDI_CH), prs};
-        if (to_board(m, 2))
+        if (to_board(m, 2)) {
+            midi_out(0xD0, prs, 0);
             ui.prs_sent = prs;
+        }
     }
     for (k = 0; k < NB; k++) {
         uint32_t bit = 1u << k;

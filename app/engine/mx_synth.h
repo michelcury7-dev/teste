@@ -30,7 +30,7 @@ typedef struct {
 } mx_split_t;
 
 typedef struct {
-    uint16_t seen, target;
+    uint32_t seen, target;                /* the count, and over it the octaves down */
     uint32_t seen_for;
     float pitch, h1, h2, rtct;
     uint32_t range_hold;
@@ -48,6 +48,9 @@ typedef struct {
     float cv_k_ctl, cv_k_sample, height_k;
     uint32_t noise_state;
     float dc_in, dc_out, dc_coeff;
+    float dc_in_r, dc_out_r;              /* the right channel's */
+    float pan_l[MX_NVOICES], pan_r[MX_NVOICES];
+    int spread;                           /* 0 (mono) .. 100 */
     uint32_t cycle_acc;
     uint64_t sample_cycle;
     uint8_t pulse;                        /* the calibration's comparator (PULSE) */
@@ -79,3 +82,6 @@ void mx_init_boot_begin(mx_synth_t *s);
 int mx_boot_step(mx_synth_t *s, uint32_t max_s);
 /* n frames (n <= MX_MAX_BLOCK) of the mono mix into out, about +-1 */
 void mx_synth_render(mx_synth_t *s, float *out, uint32_t n);
+/* the voices across the stereo field, 0 (all in the middle) .. 100; render_lr's right may be 0 (the left alone) */
+void mx_synth_spread(mx_synth_t *s, int spread);
+void mx_synth_render_lr(mx_synth_t *s, float *out, float *right, uint32_t n);

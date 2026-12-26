@@ -693,7 +693,7 @@ static uint16_t cv_sum(const uint8_t *ram, uint8_t *vb, const os_program_t *prog
 }
 
 /* a pitch before its modulations: where it starts, and the levers' bend and vibrato */
-static uint16_t pitch_start(const uint8_t *ram, uint8_t *vb, const os_pitch_t *c)
+static uint16_t pitch_start(const uint8_t *ram, uint8_t *vb, const os_pitch_t *c, int32_t lift)
 {
     int32_t d = (int16_t)c->base;
     if (c->source == 0) {
@@ -705,6 +705,7 @@ static uint16_t pitch_start(const uint8_t *ram, uint8_t *vb, const os_pitch_t *c
         vb[VB_FAST] = vb[VB_GLIDE_SRC + 1];
         d += rd16(vb + VB_GLIDE) >> 1;
     }
+    d += lift * 256;
     d = d < 0 ? 0 : d > 0x7FFF ? 0x7FFF : d;
     if (c->levers & 2)
         vb[VB_FAST] |= ram[OS_VIB_AREA + 1];
@@ -731,6 +732,24 @@ static uint16_t between(const uint16_t *t, uint16_t at)
     return (uint16_t)(b >= a ? a + ((b - a) * part >> 8) : a - ((a - b) * part >> 8));
 }
 
+/* A DCO's 16-bit count ends at B1: under it the pitch is worked out octaves higher and the synth divides it back.
+ * Gives the octaves, and in *lift the semitones to add to the pitch (keys under 12 included, which KEY clamps) */
+#define LIFT_UNDER 23                    /* an octave over the timer's floor, so that bend and vibrato have room */
+static int low_octaves(const uint8_t *vb, const os_pitch_t *c, int32_t *lift)
+{
+    int32_t key = (int32_t)vb[VB_NOTE] - 12, at;
+    int k = 0;
+    *lift = 0;
+    if (!c->source)
+        return 0;
+    at = (int16_t)c->base / 256 + key;
+    while (at + 12 * k < LIFT_UNDER && k < 4)
+        k++;
+    if (k)
+        *lift = 12 * k + (key < 0 ? key : 0);
+    return k;
+}
+
 static void run_dco(mx_machine_t *m, uint8_t *vb, const os_tables_t *tab, const os_program_t *prog, int v, int n)
 {
     uint16_t pitch, count, height, shape;
@@ -738,7 +757,11 @@ static void run_dco(mx_machine_t *m, uint8_t *vb, const os_tables_t *tab, const 
     uint32_t x;
     int32_t h;
     int click = prog->click[n] && vb[VB_SERVICE];
-    pitch = cv_sum(m->ram, vb, prog, prog->dco[n].mod, pitch_start(m->ram, vb, &prog->dco[n]));
+    {
+        int32_t lift;
+        m->dco_shift[v][n] = (uint8_t)low_octaves(vb, &prog->dco[n], &lift);
+        pitch = cv_sum(m->ram, vb, prog, prog->dco[n].mod, pitch_start(m->ram, vb, &prog->dco[n], lift));
+    }
     x = pitch + (uint32_t)(int32_t)(int16_t)prog->dco[n].offset;
     if (n == 1 && prog->unison) {            /* a unison spreads its voices' second DCOs */
         int k = v * VOICE_KEYS;
@@ -840,7 +863,7 @@ void os_voice_run(mx_machine_t *m, const os_tables_t *tab, const os_program_t *p
     run_dco(m, vb, tab, prog, v, 0);
     run_dco(m, vb, tab, prog, v, 1);
 
-    d = cv_sum(ram, vb, prog, prog->vcf.mod, pitch_start(ram, vb, &prog->vcf));
+    d = cv_sum(ram, vb, prog, prog->vcf.mod, pitch_start(ram, vb, &prog->vcf, 0));
     cv_out(m, v * 8 + MX_CV_FREQ, 2, vcf_voltage(vb, d), vb[VB_FAST]);
     vb[VB_FAST] = 0;
     d = cv_sum(ram, vb, prog, prog->fm.mod, prog->fm.base);

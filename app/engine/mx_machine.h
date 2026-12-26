@@ -66,6 +66,7 @@ typedef struct {
     volatile uint32_t rx_head, rx_tail;  /* the render puts, the machine takes */
     uint8_t tx[MX_TX_RING];
     volatile uint32_t tx_head, tx_tail;  /* the machine puts, the main loop takes */
+    uint8_t dco_shift[MX_NVOICES][2];    /* octaves below its timer's count a DCO sounds (our OS's low notes) */
     uint8_t dac_hi, dac_lo;
     uint16_t route;
     uint16_t cv_code[MX_NCV];            /* the last DAC code per channel, plus 4096 x its range bits */

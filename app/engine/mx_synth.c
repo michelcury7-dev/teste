@@ -71,7 +71,7 @@ static float white(mx_synth_t *s)
 }
 
 /* a DCO's period from its timer's count, believed once it has stayed */
-static uint16_t track_count(mx_dco_track_t *t, uint16_t count)
+static uint32_t track_count(mx_dco_track_t *t, uint32_t count)
 {
     if (count != t->seen) {
         t->seen = count;
@@ -122,10 +122,13 @@ static void controls(mx_synth_t *s, int v, mx_cem_ctl_t *c)
         mx_dco_track_t *t = &s->dco[v][d];
         uint16_t raw = mx_dco_count(m, v, d);
         int calibrating = mx_calibrating(m);
-        uint32_t count = calibrating ? raw : track_count(t, raw);
+        uint32_t tracked = calibrating ? raw : track_count(t, raw | (uint32_t)m->dco_shift[v][d] << 16);
+        uint32_t count = tracked & 0xFFFFu, down = tracked >> 16;
         float rtct = mx_range_high(m, v, d) ? RTCT_HIGH : RTCT_LOW;
         float period = (float)(count ? count : 65536u) / MX_DCO_CLOCK;
         float ws = waveshape(s, t, pin[d ? MX_CV_WSB : MX_CV_WSA], rtct, count ? count : 65536u);
+        period *= (float)(1u << down);       /* the low notes: the same ramp, over a longer period */
+        ws /= (float)(1u << down);
         if (d) {
             c->period_b = period;
             c->hold_b = count == STOPPED_COUNT && !calibrating;
@@ -306,7 +309,46 @@ static void voices_2(void *arg)                /* the second core's share: voice
     }
 }
 
-void mx_synth_render(mx_synth_t *s, float *out, uint32_t n)
+static float root(float x)               /* (no libm on the FM-1) */
+{
+    float r = x > 1.0f ? x : 1.0f;
+    int i;
+    if (x <= 0.0f)
+        return 0.0f;
+    for (i = 0; i < 8; i++)
+        r = 0.5f * (r + x / r);
+    return r;
+}
+
+void mx_synth_spread(mx_synth_t *s, int spread)
+{
+    static const float AT[MX_NVOICES] = {-0.7f, 0.42f, -0.14f, 0.14f, -0.42f, 0.7f};
+    int v;
+    s->spread = spread < 0 ? 0 : spread > 100 ? 100 : spread;
+    for (v = 0; v < MX_NVOICES; v++) {   /* constant power, 1 in the middle */
+        float p = AT[v] * (float)s->spread * 0.01f;
+        s->pan_l[v] = root(1.0f - p);
+        s->pan_r[v] = root(1.0f + p);
+    }
+}
+
+static float output(float sum, float *in, float *dc, float coeff)
+{
+    float y = sum - *in + coeff * *dc, x2;
+    *in = sum;
+    *dc = y;
+    y *= OUTPUT_GAIN;                     /* a soft clip, tanh-like */
+    if (y > 3.0f)
+        y = 3.0f;
+    if (y < -3.0f)
+        y = -3.0f;
+    x2 = y * y;
+    return y * (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+void mx_synth_render(mx_synth_t *s, float *out, uint32_t n) { mx_synth_render_lr(s, out, 0, n); }
+
+void mx_synth_render_lr(mx_synth_t *s, float *out, float *right, uint32_t n)
 {
     uint32_t i, t0 = s->clock ? s->clock() : 0u, t1, t2;
     int ahead, on_core2 = 0;
@@ -349,16 +391,19 @@ void mx_synth_render(mx_synth_t *s, float *out, uint32_t n)
         s->t_wait = t3 - t2;
     }
     for (i = 0; i < n; i++) {
-        float sum = s->out[0][i] + s->out[1][i] + s->out[2][i] + s->out[3][i] + s->out[4][i] + s->out[5][i];
-        float y = sum - s->dc_in + s->dc_coeff * s->dc_out, x2;
-        s->dc_in = sum;
-        s->dc_out = y;
-        y *= OUTPUT_GAIN;                     /* a soft clip, tanh-like */
-        if (y > 3.0f)
-            y = 3.0f;
-        if (y < -3.0f)
-            y = -3.0f;
-        x2 = y * y;
-        out[i] = y * (27.0f + x2) / (27.0f + 9.0f * x2);
+        float l = 0.0f, r = 0.0f;
+        int v;
+        if (!s->spread) {
+            l = s->out[0][i] + s->out[1][i] + s->out[2][i] + s->out[3][i] + s->out[4][i] + s->out[5][i];
+            r = l;
+        } else {
+            for (v = 0; v < MX_NVOICES; v++) {
+                l += s->out[v][i] * s->pan_l[v];
+                r += s->out[v][i] * s->pan_r[v];
+            }
+        }
+        out[i] = output(l, &s->dc_in, &s->dc_out, s->dc_coeff);
+        if (right)
+            right[i] = output(r, &s->dc_in_r, &s->dc_out_r, s->dc_coeff);
     }
 }

@@ -4,16 +4,21 @@
 #pragma once
 #include <stdint.h>
 
+#include "reverb.h"
 #include "patch.h"
 #include "perform.h"
 
-enum { PAGE_MAIN, PAGE_ARP, PAGE_SEQ, PAGE_CHORD, PAGE_GLOBAL, PAGE_PATCH, NPAGE };
+enum { PAGE_MAIN, PAGE_ARP, PAGE_SEQ, PAGE_CHORD, PAGE_GLOBAL, PAGE_PATCH, PAGE_KEYS, PAGE_REVERB, NPAGE };
+/* the PATCH page (GLO again): a patch's own, over the GLOBAL page's */
+enum { KEYF_STEREO, KEYF_LOW, KEYF_HIGH, KEYF_OUT, KEYF_CTL, KEYF_CHORUS, KEYF_REV, KEYF_RVMIX, KEYF_RVDECAY, NKEYF };
 enum { ARPF_MODE, ARPF_RANGE, ARPF_TEMPO, ARPF_DIV, ARPF_GATE, ARPF_LATCH, NARPF };
 enum { SEQF_STEPS, SEQF_PULSES, SEQF_ROTATE, SEQF_NOTE };      /* a track's, on K1 .. K4 */
 enum { SEQC_TEMPO, SEQC_DIV, SEQC_GATE };                      /* the clock row's, on K1 .. K3 */
 #define SEQ_ROWS (SEQ_TRACKS + 1)
 enum { CHORDF_KEY, CHORDF_SCALE, CHORDF_TYPE, CHORDF_VOICING, NCHORDF };
-enum { GLOBAL_OCTAVE, GLOBAL_LINK, GLOBAL_PRESETS, GLOBAL_BLE, NGLOBAL };
+enum { GLOBAL_OCTAVE, GLOBAL_LINK, GLOBAL_PRESETS, GLOBAL_BLE, GLOBAL_IN, GLOBAL_CHANNEL, GLOBAL_LOW, GLOBAL_HIGH,
+       GLOBAL_KEYCTL, GLOBAL_STEREO,
+       GLOBAL_CHORUS, GLOBAL_CHNOISE, GLOBAL_CHMIX, GLOBAL_CHOUT, NGLOBAL };
 
 /* Ableton Link as app.c finds it: off; on with no Wi-Fi network kept; looking for those kept; joining one; the last
  * join failed (link_why); joined and alone in its session; following a session with peers */
@@ -23,7 +28,17 @@ typedef struct {
     int page;
     uint8_t sel[NPAGE];                  /* each page's row */
     pf_cfg_t cfg;
-    int8_t octave;                       /* -2 .. +2 */
+    int8_t octave;                       /* -4 .. +2 */
+    uint8_t midi_ch;                     /* the keys' MIDI out channel, 0 .. 15 */
+    uint8_t midi_in;                     /* the channel listened to, 1 .. 16; 0 all */
+    uint8_t key_lo, key_hi;              /* the notes the keys send out */
+    uint8_t keyctl;                      /* the black keys as performance controls */
+    uint8_t spread;                      /* stereo, 0 .. 100 */
+    uint8_t chorus;                      /* 0 off, 1 I, 2 II */
+    uint8_t ch_noise, ch_mix, ch_out;    /* hiss; 0 .. 100; 0 stereo, 1 mono, 2 wide */
+    uint8_t rv[NRV];                     /* the reverb's controls (reverb.h) */
+    uint8_t pk[NKEYF];                   /* the patch's: 0 GLOBAL, else the value + 1 (stereo: tens + 1) */
+    uint8_t pk_ok;                       /* the patch can keep them (000 .. 199) */
     uint8_t link;                        /* Ableton Link on */
     uint8_t ignore;                      /* the presets' extras are not used (ui/extras.h) */
     uint8_t ble;                         /* Bluetooth on */

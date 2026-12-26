@@ -130,3 +130,22 @@ controllers, program change, and Oberheim's SysEx (`F0 10 06 ...`), so editors a
 
 M-Vave Matrix 6000 is not affiliated with Oberheim or M-VAVE. Oberheim and the Matrix names are their owners'
 trademarks, named only to say what this firmware plays.
+
+## GLOBAL: keys as a controller, and stereo
+
+- **MIDI IN** (OMNI, 1-16): the channel the FM-1 listens to. **MIDI OUT** (1-16): the channel its keys send on (USB).
+- **LOW KEY**, **HIGH KEY**: notes outside are silent, from the keys (after the octave shift) and from MIDI in. Arpeggiator, sequencer and chord notes are not sent.
+- **KEY CONTROL**: the white keys are off; the black keys, from the left, are bend down (3), bend up (2), modulation
+  (3), bend down (2), bend up (1).
+- **STEREO** (0-100 %): spreads the six voices left and right.
+
+SAVE on GLOBAL keeps them.
+
+**Chorus** (Chorus106, JUNO-106 style): CHORUS (OFF, I, II), CHORUS NOISE, CHORUS MIX (50 % is the real instrument),
+CHORUS OUT (STEREO, MONO, WIDE: clean left, chorus right).
+
+**Reverb** (FX twice; DATTORRO-PLATE-Z at 22.05 kHz, 16-bit): on/off, mix, decay, pre-delay, diffusion, modulation,
+damping, low and high cut. SAVE there keeps them; REVERB, MIX and DECAY can also be a patch's own (PATCH page).
+
+**PATCH page** (GLO again): STEREO, LOW KEY, HIGH KEY, MIDI OUT, KEY CONTROL and CHORUS for this patch alone, each GLOBAL until
+turned. SAVE keeps them with the patch (000-199), by its number. The octave now goes from -4 to +2.
